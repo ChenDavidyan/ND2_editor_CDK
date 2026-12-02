@@ -603,6 +603,29 @@ def launch(
             )
             annotation_layer.mode = "select"
 
+        def _translate_annotations_for_crop(
+            old_bbox: tuple[int, int, int, int] | None,
+            new_bbox: tuple[int, int, int, int] | None,
+        ) -> None:
+            """Keep annotation shapes fixed in full-image coordinates across crop changes."""
+            if (
+                annotation_layer is None
+                or annotation_layer not in viewer.layers
+                or len(annotation_layer.data) == 0
+            ):
+                return
+            old_y = int(old_bbox[0]) if old_bbox is not None else 0
+            old_x = int(old_bbox[2]) if old_bbox is not None else 0
+            new_y = int(new_bbox[0]) if new_bbox is not None else 0
+            new_x = int(new_bbox[2]) if new_bbox is not None else 0
+            shift = np.array([old_y - new_y, old_x - new_x], dtype=float)
+            if np.allclose(shift, 0.0):
+                return
+            annotation_layer.data = [
+                np.asarray(points, dtype=float) + shift
+                for points in annotation_layer.data
+            ]
+
         def _capture_annotation_snapshot(*, dashed: bool = False) -> dict | None:
             if (
                 annotation_layer is None
@@ -1290,6 +1313,7 @@ def launch(
                 state["fov_direction"] = 1 if int(p) > int(state["p"]) else -1
                 if state["crop_bbox"] is not None:
                     print(f"[ROI] POV changed (P {state['p']} -> {p}) → clearing crop.")
+                _translate_annotations_for_crop(state["crop_bbox"], None)
                 state["crop_bbox"] = None
                 plane_cache.clear()
                 state["full_proj_cyx"] = None
@@ -1328,6 +1352,7 @@ def launch(
                 state["fov_direction"] = 1 if p > int(state["p"]) else -1
                 if state["crop_bbox"] is not None:
                     print(f"[ROI] FOV changed (P {state['p']} -> {p}) -> clearing crop.")
+                _translate_annotations_for_crop(state["crop_bbox"], None)
                 state["crop_bbox"] = None
                 plane_cache.clear()
                 state["full_proj_cyx"] = None
@@ -1632,6 +1657,7 @@ def launch(
             y_offset = old_crop[0] if old_crop is not None else 0
             x_offset = old_crop[2] if old_crop is not None else 0
             full_bbox = (y0 + y_offset, y1 + y_offset, x0 + x_offset, x1 + x_offset)
+            _translate_annotations_for_crop(old_crop, full_bbox)
             state["crop_bbox"] = full_bbox
             print(
                 f"[ROI] Cropped to full-image bbox px: y={full_bbox[0]}:{full_bbox[1]}, "
@@ -1651,6 +1677,8 @@ def launch(
             if state["crop_bbox"] is None:
                 print("[ROI] No crop active.")
                 return
+            old_crop = state["crop_bbox"]
+            _translate_annotations_for_crop(old_crop, None)
             state["crop_bbox"] = None
             print("[ROI] Crop cleared → back to full image.")
             nonlocal roi_layer

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import csv
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from time import perf_counter
 
 import napari
@@ -304,6 +308,85 @@ def _draw_marks_snapshot(
     return np.asarray(img, dtype=np.uint8)
 
 
+def _burn_shapes_snapshot(rgb: np.ndarray, annotation: dict | None) -> np.ndarray:
+    if annotation is None or not annotation.get("data"):
+        return rgb
+    image = Image.fromarray(rgb, mode="RGB").convert("RGBA")
+    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    def rgba(values):
+        values = np.clip(np.asarray(values, dtype=float), 0.0, 1.0)
+        if values.size < 4:
+            values = np.append(values[:3], 1.0)
+        return tuple(int(round(value * 255)) for value in values[:4])
+
+    def dashed_line(points, color, width, closed=False):
+        points = list(points) + ([points[0]] if closed and points else [])
+        segments, total = [], 0.0
+        for start, end in zip(points[:-1], points[1:]):
+            length = float(np.hypot(end[0] - start[0], end[1] - start[1]))
+            if length > 0:
+                segments.append((total, total + length, start, end))
+                total += length
+        position = 0.0
+        while position < total:
+            dash_end = min(total, position + 14.0)
+            for segment_start, segment_end, start, end in segments:
+                lo, hi = max(position, segment_start), min(dash_end, segment_end)
+                if hi <= lo:
+                    continue
+                length = segment_end - segment_start
+                a, b = (lo - segment_start) / length, (hi - segment_start) / length
+                draw.line(
+                    [
+                        (int(round(start[0] + (end[0] - start[0]) * a)), int(round(start[1] + (end[1] - start[1]) * a))),
+                        (int(round(start[0] + (end[0] - start[0]) * b)), int(round(start[1] + (end[1] - start[1]) * b))),
+                    ],
+                    fill=color,
+                    width=width,
+                )
+            position += 23.0
+
+    edge_colors = annotation["edge_colors"]
+    face_colors = annotation["face_colors"]
+    widths = annotation["edge_widths"]
+    for index, (points, shape_type) in enumerate(zip(annotation["data"], annotation["shape_types"])):
+        coordinates = [(int(round(x)), int(round(y))) for y, x in points]
+        if not coordinates:
+            continue
+        edge = rgba(edge_colors[min(index, len(edge_colors) - 1)])
+        face = rgba(face_colors[min(index, len(face_colors) - 1)])
+        width = max(1, int(round(widths[min(index, len(widths) - 1)])))
+        if shape_type == "ellipse":
+            xs, ys = [p[0] for p in coordinates], [p[1] for p in coordinates]
+            bounds = (min(xs), min(ys), max(xs), max(ys))
+            if face[3]:
+                draw.ellipse(bounds, fill=face)
+            if annotation.get("dashed"):
+                cx, cy = (bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2
+                rx, ry = (bounds[2] - bounds[0]) / 2, (bounds[3] - bounds[1]) / 2
+                samples = [
+                    (int(round(cx + rx * np.cos(a))), int(round(cy + ry * np.sin(a))))
+                    for a in np.linspace(0, 2 * np.pi, 181)[:-1]
+                ]
+                dashed_line(samples, edge, width, closed=True)
+            else:
+                draw.ellipse(bounds, outline=edge, width=width)
+        elif shape_type in ("line", "path"):
+            if annotation.get("dashed"):
+                dashed_line(coordinates, edge, width)
+            else:
+                draw.line(coordinates, fill=edge, width=width, joint="curve")
+        else:
+            draw.polygon(coordinates, fill=face if face[3] else None)
+            if annotation.get("dashed"):
+                dashed_line(coordinates, edge, width, closed=True)
+            else:
+                draw.line(coordinates + [coordinates[0]], fill=edge, width=width, joint="curve")
+    return np.asarray(Image.alpha_composite(image, overlay).convert("RGB"), dtype=np.uint8)
+
+
 def _layer_imagej_lut(layer) -> np.ndarray:
     try:
         rgba = layer.colormap.map(np.linspace(0.0, 1.0, 256))
@@ -313,7 +396,21 @@ def _layer_imagej_lut(layer) -> np.ndarray:
         return np.stack([values, values, values], axis=0)
 
 
-def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] | None = None):
+def launch(
+    nd2_path: str,
+    out_dir: str | None = None,
+    channel_names: list[str] | None = None,
+    initial_preferences: dict | None = None,
+):
+    if initial_preferences is None:
+        encoded_preferences = os.environ.pop("ND2_ORTHOGONAL_PREFERENCES", "")
+        if encoded_preferences:
+            try:
+                initial_preferences = json.loads(encoded_preferences)
+            except Exception as exc:
+                print(f"[Preferences] Could not restore orthogonal viewer settings: {exc}")
+    initial_preferences = dict(initial_preferences or {})
+    restored_ui = dict(initial_preferences.get("ui", {}))
     nd2_path = Path(nd2_path)
     out_dir = Path(out_dir) if out_dir else nd2_path.with_suffix("").with_name(nd2_path.stem + "_orthogonal")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -334,6 +431,7 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
 
         ch_infos_raw = get_channel_info(f, nC_fallback=nC)
         ch_infos_disp = order_channels_for_display(ch_infos_raw)
+        channel_preferences = tuple(initial_preferences.get("channels", ()))
 
         if channel_names is not None and len(channel_names) == nC:
             by_raw = {i: channel_names[i] for i in range(nC)}
@@ -346,6 +444,22 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
                     is_brightfield=ci.is_brightfield,
                 )
                 for ci in ch_infos_disp
+            ]
+
+        if channel_preferences:
+            ch_infos_disp = [
+                type(ci)(
+                    index=ci.index,
+                    name=(
+                        str(channel_preferences[di].get("name", ci.name))
+                        if di < len(channel_preferences)
+                        else ci.name
+                    ),
+                    excitation_nm=ci.excitation_nm,
+                    emission_nm=ci.emission_nm,
+                    is_brightfield=ci.is_brightfield,
+                )
+                for di, ci in enumerate(ch_infos_disp)
             ]
 
         default_colormaps = {di: _default_cmap_for(ci) for di, ci in enumerate(ch_infos_disp)}
@@ -376,6 +490,8 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
         volume_cache: dict[int, np.ndarray] = {}
         rotated_cache: dict[tuple, tuple[np.ndarray, int, int]] = {}
         projection_cache = {
+            "xy_full_key": None,
+            "xy_full": None,
             "xy_key": None,
             "xy": None,
             "xz_key": None,
@@ -402,7 +518,12 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
         load_progress_layout.addWidget(load_progress_label)
         load_progress_layout.addWidget(load_progress_bar)
         save_queue = SaveQueueWidget()
-        output_state = {"dir": out_dir}
+        output_state = {
+            "dir": out_dir,
+            "custom_destination": bool(
+                initial_preferences.get("custom_output_destination", out_dir is not None)
+            ),
+        }
         reserved_output_paths: set[Path] = set()
         output_widget = QtWidgets.QWidget()
         output_layout = QtWidgets.QVBoxLayout(output_widget)
@@ -422,9 +543,16 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
             if selected:
                 output_state["dir"] = Path(selected)
                 output_state["dir"].mkdir(parents=True, exist_ok=True)
+                output_state["custom_destination"] = True
                 output_label.setText(f"Output: {output_state['dir']}")
 
         output_button.clicked.connect(_choose_output_folder)
+
+        load_file_widget = QtWidgets.QWidget()
+        load_file_layout = QtWidgets.QVBoxLayout(load_file_widget)
+        load_file_layout.setContentsMargins(0, 0, 0, 0)
+        load_file_button = QtWidgets.QPushButton("Load new ND2 file")
+        load_file_layout.addWidget(load_file_button)
 
         pad = 30
         roi_layer = None
@@ -436,6 +564,7 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
         batch_preview_signature = None
         xy_batch_preview_layer = None
         xy_batch_preview_signature = None
+        annotation_layer = None
         z_range_syncing = False
         z_range_timer = QtCore.QTimer()
         z_range_timer.setSingleShot(True)
@@ -458,6 +587,78 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
             "active_y_size": nY,
             "active_x_size": nX,
         }
+
+        def _ensure_annotation_layer():
+            nonlocal annotation_layer
+            if annotation_layer is not None and annotation_layer in viewer.layers:
+                return annotation_layer
+            annotation_layer = viewer.add_shapes(
+                name="ANNOTATIONS",
+                edge_width=4,
+                edge_color="yellow",
+                face_color=[1.0, 1.0, 0.0, 0.0],
+            )
+            annotation_layer.mode = "select"
+            return annotation_layer
+
+        def _capture_annotation_snapshot(dashed: bool = False) -> dict | None:
+            layer = annotation_layer
+            if layer is None or layer not in viewer.layers or len(layer.data) == 0:
+                return None
+            return {
+                "data": tuple(np.asarray(points, dtype=float).copy() for points in layer.data),
+                "shape_types": tuple(str(value) for value in layer.shape_type),
+                "edge_colors": np.asarray(layer.edge_color, dtype=float).copy(),
+                "face_colors": np.asarray(layer.face_color, dtype=float).copy(),
+                "edge_widths": np.asarray(layer.edge_width, dtype=float).reshape(-1).copy(),
+                "dashed": bool(dashed),
+            }
+
+        def _remap_annotations_after_crop(old_layout: dict[str, float], old_bbox) -> None:
+            layer = annotation_layer
+            if layer is None or layer not in viewer.layers or len(layer.data) == 0:
+                return
+
+            new_layout = _panel_layout()
+            old_y = 0 if old_bbox is None else int(old_bbox[0])
+            old_x = 0 if old_bbox is None else int(old_bbox[2])
+            new_bbox = state["crop_bbox"]
+            new_y = 0 if new_bbox is None else int(new_bbox[0])
+            new_x = 0 if new_bbox is None else int(new_bbox[2])
+            source_delta = np.array([new_y - old_y, new_x - old_x], dtype=float)
+
+            def contains(panel: str, point: np.ndarray) -> bool:
+                prefix = panel.lower()
+                y0, x0 = old_layout[f"{prefix}_y"], old_layout[f"{prefix}_x"]
+                return (
+                    y0 <= point[0] <= y0 + old_layout[f"{prefix}_h"]
+                    and x0 <= point[1] <= x0 + old_layout[f"{prefix}_w"]
+                )
+
+            remapped = []
+            for shape in layer.data:
+                points = np.asarray(shape, dtype=float).copy()
+                center = points.mean(axis=0)
+                if contains("XY", center):
+                    panel = "xy"
+                    content_delta = source_delta
+                elif contains("XZ", center):
+                    panel = "xz"
+                    content_delta = np.array([0.0, source_delta[1]])
+                elif contains("YZ", center):
+                    panel = "yz"
+                    content_delta = np.array([source_delta[0], 0.0])
+                else:
+                    remapped.append(points)
+                    continue
+                old_origin = np.array(
+                    [old_layout[f"{panel}_y"], old_layout[f"{panel}_x"]], dtype=float
+                )
+                new_origin = np.array(
+                    [new_layout[f"{panel}_y"], new_layout[f"{panel}_x"]], dtype=float
+                )
+                remapped.append(points + new_origin - old_origin - content_delta)
+            layer.data = remapped
         roi_default_um = 1000
         roi_default_h_px = min(1000, max(10, nY))
         roi_default_w_px = min(1000, max(10, nX))
@@ -587,18 +788,36 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
                 round(float(state.get("image_angle", 0.0)), 6),
             )
             xy_key = (*base_key, z_slice.start, z_slice.stop)
+            xy_full_key = (*base_key, 0, z_size)
             xz_key = (*base_key, y_slice.start, y_slice.stop)
             yz_key = (*base_key, x_slice.start, x_slice.stop)
             changed: set[str] = set()
 
             stage = perf_counter()
-            if projection_cache["xy_key"] != xy_key or projection_cache["xy"] is None:
+            full_xy_computed = False
+            if (
+                projection_cache["xy_full_key"] != xy_full_key
+                or projection_cache["xy_full"] is None
+            ):
+                projection_cache["xy_full"] = volume.max(axis=1)
+                projection_cache["xy_full_key"] = xy_full_key
+                full_xy_computed = True
+
+            if xy_key == xy_full_key:
+                if projection_cache["xy_key"] != xy_key or projection_cache["xy"] is None:
+                    projection_cache["xy"] = projection_cache["xy_full"]
+                    projection_cache["xy_key"] = xy_key
+                    changed.add("XY")
+                timings["xy"] = "full computed" if full_xy_computed else "full cached"
+            elif projection_cache["xy_key"] != xy_key or projection_cache["xy"] is None:
                 projection_cache["xy"] = volume[:, z_slice, :, :].max(axis=1)
                 projection_cache["xy_key"] = xy_key
                 changed.add("XY")
-                timings["xy"] = "computed"
+                timings["xy"] = (
+                    "full+range computed" if full_xy_computed else "range computed"
+                )
             else:
-                timings["xy"] = "cached"
+                timings["xy"] = "range cached"
             timings["xy_ms"] = (perf_counter() - stage) * 1000.0
 
             stage = perf_counter()
@@ -1065,16 +1284,26 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
                     layer.translate = (0.0, 0.0)
                     layer.scale = (1.0, 1.0)
                 else:
+                    saved_channel = channel_preferences[di] if di < len(channel_preferences) else {}
                     layer = viewer.add_image(
                         canvas,
                         name=lname,
-                        blending="additive",
-                        visible=True,
+                        blending=str(saved_channel.get("blending", "additive")),
+                        visible=bool(saved_channel.get("visible", True)),
+                        opacity=float(saved_channel.get("opacity", 1.0)),
                         translate=(0.0, 0.0),
                         scale=(1.0, 1.0),
                     )
-                    layer.colormap = default_colormaps.get(di, "gray")
+                    try:
+                        layer.colormap = str(
+                            saved_channel.get("colormap", default_colormaps.get(di, "gray"))
+                        )
+                    except Exception:
+                        layer.colormap = default_colormaps.get(di, "gray")
                     contrast_limits = default_contrast_limits.get(di)
+                    saved_limits = saved_channel.get("contrast_limits")
+                    if saved_limits is not None and len(saved_limits) == 2:
+                        contrast_limits = (float(saved_limits[0]), float(saved_limits[1]))
                     if contrast_limits is not None:
                         layer.contrast_limits = contrast_limits
                     layer.metadata = {
@@ -1123,6 +1352,9 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
                     if ly.name == active_name:
                         viewer.layers.selection.active = ly
                         break
+
+            _update_batch_expected_count()
+            _update_xy_batch_expected_count()
 
             viewer.status = (
                 f"P={state['p']} | XY Z={state['xy_z0']}:{state['xy_z1']} | "
@@ -1336,6 +1568,8 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
             x0 = max(0, min(x0, nX - 1))
             x1 = max(x0 + 1, min(x1, nX))
 
+            old_layout = _panel_layout()
+            old_bbox = state["crop_bbox"]
             state["crop_bbox"] = (y0, y1, x0, x1)
             _clamp_crosshair_to_active_xy()
             print(f"[ROI] Cropped to full-image bbox: y={y0}:{y1}, x={x0}:{x1}")
@@ -1344,16 +1578,20 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
                 viewer.layers.remove(roi_layer)
                 roi_layer = None
             refresh(reason="crop to ROI")
+            _remap_annotations_after_crop(old_layout, old_bbox)
 
         @magicgui(call_button="Reset crop")
         def reset_crop():
             nonlocal roi_layer
+            old_layout = _panel_layout()
+            old_bbox = state["crop_bbox"]
             state["crop_bbox"] = None
             _clamp_crosshair_to_active_xy()
             if roi_layer is not None and roi_layer in viewer.layers:
                 viewer.layers.remove(roi_layer)
                 roi_layer = None
             refresh(reason="reset crop")
+            _remap_annotations_after_crop(old_layout, old_bbox)
 
         @magicgui(call_button="Save cropped CZYX Fiji TIFF")
         def save_cropped_tiff():
@@ -1414,6 +1652,23 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
         for checkbox in (save_xy_checkbox, save_xz_checkbox, save_yz_checkbox):
             checkbox.setChecked(True)
 
+        annotation_widget = QtWidgets.QWidget()
+        annotation_layout = QtWidgets.QVBoxLayout(annotation_widget)
+        annotation_layout.setContentsMargins(0, 0, 0, 0)
+        annotation_layout.addWidget(
+            QtWidgets.QLabel("Draw on the ANNOTATIONS Shapes layer with Napari's shape tools.")
+        )
+        save_annotations_checkbox = QtWidgets.QCheckBox("Save annotations in JPEGs")
+        save_annotations_checkbox.setChecked(True)
+        dashed_annotations_checkbox = QtWidgets.QCheckBox(
+            "Render annotation outlines as dashed"
+        )
+        dashed_annotations_checkbox.setChecked(False)
+        dashed_annotations_checkbox.setEnabled(True)
+        save_annotations_checkbox.toggled.connect(dashed_annotations_checkbox.setEnabled)
+        annotation_layout.addWidget(save_annotations_checkbox)
+        annotation_layout.addWidget(dashed_annotations_checkbox)
+
         @magicgui(call_button="Save orthogonal merged JPEG")
         def save_merged():
             visible_layers = tuple(_channel_layers(include_hidden=False))
@@ -1422,6 +1677,11 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
                 return
 
             snapshots = tuple(_capture_layer_render_snapshot(layer) for layer in visible_layers)
+            annotation_snapshot = (
+                _capture_annotation_snapshot(dashed_annotations_checkbox.isChecked())
+                if save_annotations_checkbox.isChecked()
+                else None
+            )
             fallback_shape = tuple(state["canvas_shape"])
             crosshair_lines, _point = _crosshair_geometry()
             mark_lines = tuple(
@@ -1462,6 +1722,7 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
             def write_merged(progress):
                 progress(0, 4, "Rendering visible channels")
                 merged = _merge_layer_snapshots(snapshots, fallback_shape)
+                merged = _burn_shapes_snapshot(merged, annotation_snapshot)
                 progress(1, 4, "Drawing crosshair and range marks")
                 marked = _draw_marks_snapshot(merged, mark_lines, mark_slabs)
                 out.mkdir(parents=True, exist_ok=True)
@@ -1495,6 +1756,11 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
                 return
 
             full_snapshots = tuple(_capture_layer_render_snapshot(layer) for layer in visible_layers)
+            full_annotation = (
+                _capture_annotation_snapshot(dashed_annotations_checkbox.isChecked())
+                if save_annotations_checkbox.isChecked()
+                else None
+            )
             layout = _panel_layout()
             canvas_h, canvas_w = (int(value) for value in state["canvas_shape"])
             panel_boxes = {
@@ -1540,8 +1806,23 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
                 offset = np.array([y0, x0], dtype=float)
                 panel_lines = tuple(line - offset for line in all_lines)
                 panel_slabs = tuple(rect - offset for rect in all_slabs)
+                panel_annotation = None
+                if full_annotation is not None:
+                    panel_annotation = {
+                        **full_annotation,
+                        "data": tuple(
+                            points - offset for points in full_annotation["data"]
+                        ),
+                    }
                 panel_jobs.append(
-                    (panel, panel_snapshots, (y1 - y0, x1 - x0), panel_lines, panel_slabs)
+                    (
+                        panel,
+                        panel_snapshots,
+                        (y1 - y0, x1 - x0),
+                        panel_lines,
+                        panel_slabs,
+                        panel_annotation,
+                    )
                 )
 
             saved_p = int(state["p"])
@@ -1582,9 +1863,10 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
                 out.mkdir(parents=True, exist_ok=True)
                 total = len(panel_jobs) * 4
                 done = 0
-                for panel, snapshots, shape, lines, slabs in panel_jobs:
+                for panel, snapshots, shape, lines, slabs, annotation in panel_jobs:
                     progress(done, total, f"Rendering {panel}")
                     merged = _merge_layer_snapshots(snapshots, shape)
+                    merged = _burn_shapes_snapshot(merged, annotation)
                     done += 1
                     progress(done, total, f"Drawing {panel} marks")
                     marked = _draw_marks_snapshot(merged, lines, slabs)
@@ -1649,6 +1931,8 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
         batch_form.addRow("Thickness", batch_thickness)
         batch_form.addRow("Placement", batch_alignment)
         batch_layout.addLayout(batch_form)
+        batch_expected_label = QtWidgets.QLabel("Expected images: 0")
+        batch_layout.addWidget(batch_expected_label)
 
         batch_button_row = QtWidgets.QHBoxLayout()
         batch_preview_button = QtWidgets.QPushButton("Preview bands")
@@ -1696,6 +1980,10 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
             if batch_yz_checkbox.isChecked():
                 selected_ranges["YZ"] = _batch_ranges(int(round(layout["xy_w"])))
             return selected_ranges
+
+        def _update_batch_expected_count(*_args) -> None:
+            count = sum(len(ranges) for ranges in _selected_batch_ranges().values())
+            batch_expected_label.setText(f"Expected images: {count}")
 
         def _preview_batch_bands() -> None:
             nonlocal batch_preview_layer, batch_preview_signature
@@ -1883,6 +2171,11 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
         batch_spacing.valueChanged.connect(_refresh_batch_preview_if_visible)
         batch_thickness.valueChanged.connect(_refresh_batch_preview_if_visible)
         batch_alignment.currentTextChanged.connect(_refresh_batch_preview_if_visible)
+        batch_xz_checkbox.toggled.connect(_update_batch_expected_count)
+        batch_yz_checkbox.toggled.connect(_update_batch_expected_count)
+        batch_spacing.valueChanged.connect(_update_batch_expected_count)
+        batch_thickness.valueChanged.connect(_update_batch_expected_count)
+        batch_alignment.currentTextChanged.connect(_update_batch_expected_count)
 
         xy_batch_group = QtWidgets.QGroupBox("XY batch by Z slices")
         xy_batch_layout = QtWidgets.QVBoxLayout(xy_batch_group)
@@ -1907,6 +2200,8 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
         xy_batch_form.addRow("Spacing (slices)", xy_batch_spacing)
         xy_batch_layout.addLayout(xy_batch_form)
         xy_batch_layout.addWidget(xy_batch_incomplete)
+        xy_batch_expected_label = QtWidgets.QLabel("Expected images: 0")
+        xy_batch_layout.addWidget(xy_batch_expected_label)
         xy_batch_button_row = QtWidgets.QHBoxLayout()
         xy_batch_preview_button = QtWidgets.QPushButton("Preview Z bands")
         xy_batch_clear_button = QtWidgets.QPushButton("Clear Z preview")
@@ -1936,6 +2231,11 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
                 ranges.append((position, stop))
                 position += spacing
             return ranges
+
+        def _update_xy_batch_expected_count(*_args) -> None:
+            xy_batch_expected_label.setText(
+                f"Expected images: {len(_xy_batch_ranges())}"
+            )
 
         def _preview_xy_batch_bands() -> None:
             nonlocal xy_batch_preview_layer, xy_batch_preview_signature
@@ -2107,6 +2407,93 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
         xy_batch_thickness.valueChanged.connect(_refresh_xy_batch_preview_if_visible)
         xy_batch_spacing.valueChanged.connect(_refresh_xy_batch_preview_if_visible)
         xy_batch_incomplete.toggled.connect(_refresh_xy_batch_preview_if_visible)
+        xy_batch_start.valueChanged.connect(_update_xy_batch_expected_count)
+        xy_batch_end.valueChanged.connect(_update_xy_batch_expected_count)
+        xy_batch_thickness.valueChanged.connect(_update_xy_batch_expected_count)
+        xy_batch_spacing.valueChanged.connect(_update_xy_batch_expected_count)
+        xy_batch_incomplete.toggled.connect(_update_xy_batch_expected_count)
+
+        def _restore_ui_preferences() -> None:
+            if not restored_ui:
+                return
+
+            def bounded(name: str, default: int, upper: int) -> int:
+                return max(0, min(int(restored_ui.get(name, default)), max(0, upper)))
+
+            state.update(
+                {
+                    "p": bounded("p", 0, nP - 1),
+                    "xy_z0": bounded("xy_z0", state["xy_z0"], nZ - 1),
+                    "xy_z1": bounded("xy_z1", state["xy_z1"], nZ - 1),
+                    "xz_y0": bounded("xz_y0", state["xz_y0"], nY - 1),
+                    "xz_y1": bounded("xz_y1", state["xz_y1"], nY - 1),
+                    "yz_x0": bounded("yz_x0", state["yz_x0"], nX - 1),
+                    "yz_x1": bounded("yz_x1", state["yz_x1"], nX - 1),
+                    "cross_y": bounded("cross_y", state["cross_y"], nY - 1),
+                    "cross_x": bounded("cross_x", state["cross_x"], nX - 1),
+                    "image_angle": float(restored_ui.get("image_angle", 0.0)),
+                }
+            )
+            for name in ("p", "xy_z0", "xy_z1", "xz_y0", "xz_y1", "yz_x0", "yz_x1"):
+                getattr(controls, name).value = int(state[name])
+
+            crosshair_slabs.x_position.value = int(state["cross_x"])
+            crosshair_slabs.y_position.value = int(state["cross_y"])
+            crosshair_slabs.z_center.value = bounded("z_center", nZ // 2, nZ - 1)
+            crosshair_slabs.z_thickness.value = max(
+                1, min(int(restored_ui.get("z_thickness", nZ)), nZ)
+            )
+            crosshair_slabs.y_thickness.value = float(
+                restored_ui.get("y_thickness", y_thickness_default)
+            )
+            crosshair_slabs.x_thickness.value = float(
+                restored_ui.get("x_thickness", x_thickness_default)
+            )
+            crosshair_slabs.image_angle.value = float(state["image_angle"])
+            crosshair_slabs.apply_rotation.value = bool(
+                restored_ui.get("apply_rotation", False)
+            )
+
+            roi_size.height_value.value = float(
+                restored_ui.get("roi_height", roi_h_default)
+            )
+            roi_size.width_value.value = float(
+                restored_ui.get("roi_width", roi_w_default)
+            )
+            save_xy_checkbox.setChecked(bool(restored_ui.get("save_xy", True)))
+            save_xz_checkbox.setChecked(bool(restored_ui.get("save_xz", True)))
+            save_yz_checkbox.setChecked(bool(restored_ui.get("save_yz", True)))
+            save_annotations_checkbox.setChecked(
+                bool(restored_ui.get("save_annotations", True))
+            )
+            dashed_annotations_checkbox.setChecked(
+                bool(restored_ui.get("dashed_annotations", False))
+            )
+
+            batch_xz_checkbox.setChecked(bool(restored_ui.get("batch_xz", True)))
+            batch_yz_checkbox.setChecked(bool(restored_ui.get("batch_yz", True)))
+            batch_spacing.setValue(float(restored_ui.get("batch_spacing", 300.0)))
+            batch_thickness.setValue(float(restored_ui.get("batch_thickness", 20.0)))
+            alignment = str(restored_ui.get("batch_alignment", "Start-aligned"))
+            alignment_index = batch_alignment.findText(alignment)
+            if alignment_index >= 0:
+                batch_alignment.setCurrentIndex(alignment_index)
+
+            xy_batch_start.setValue(bounded("xy_batch_start", 0, nZ - 1))
+            xy_batch_end.setValue(bounded("xy_batch_end", nZ - 1, nZ - 1))
+            xy_batch_thickness.setValue(
+                max(1, min(int(restored_ui.get("xy_batch_thickness", min(5, nZ))), nZ))
+            )
+            xy_batch_spacing.setValue(
+                max(1, min(int(restored_ui.get("xy_batch_spacing", min(10, nZ))), nZ))
+            )
+            xy_batch_incomplete.setChecked(
+                bool(restored_ui.get("xy_batch_incomplete", False))
+            )
+
+        _restore_ui_preferences()
+        _update_batch_expected_count()
+        _update_xy_batch_expected_count()
 
         fov_navigator = None
 
@@ -2147,7 +2534,7 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
                 preload_all_thumbnails=True,
             )
             viewer.window.add_dock_widget(fov_navigator, area="top", name="FOV Navigator")
-            _select_fov_item(0)
+            _select_fov_item(int(state["p"]))
 
         @viewer.bind_key("N", overwrite=True)
         def _shortcut_next_fov(_viewer):
@@ -2165,6 +2552,104 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
         def _shortcut_crop_to_roi(_viewer):
             crop_to_roi()
 
+        def _load_new_nd2() -> None:
+            selected = QtWidgets.QFileDialog.getOpenFileName(
+                viewer.window._qt_window,
+                "Load a new ND2 file",
+                str(nd2_path.parent),
+                "Nikon ND2 files (*.nd2);;All files (*)",
+            )[0]
+            if not selected:
+                return
+            selected_path = Path(selected)
+            if selected_path.resolve() == nd2_path.resolve():
+                viewer.status = "That ND2 file is already open."
+                return
+
+            layers_by_index = {
+                getattr(layer, "metadata", {}).get("display_index"): layer
+                for layer in _channel_layers(include_hidden=True)
+            }
+            channels = []
+            for di, ci in enumerate(ch_infos_disp):
+                layer = layers_by_index.get(di)
+                if layer is None:
+                    channels.append({"name": ci.name})
+                    continue
+                channels.append(
+                    {
+                        "name": str(layer.name),
+                        "contrast_limits": [float(value) for value in layer.contrast_limits],
+                        "colormap": str(getattr(layer.colormap, "name", "gray")),
+                        "opacity": float(layer.opacity),
+                        "visible": bool(layer.visible),
+                        "blending": str(getattr(layer.blending, "value", layer.blending)),
+                    }
+                )
+            preferences = {
+                "channels": channels,
+                "custom_output_destination": bool(output_state["custom_destination"]),
+                "ui": {
+                    "p": int(state["p"]),
+                    "xy_z0": int(state["xy_z0"]),
+                    "xy_z1": int(state["xy_z1"]),
+                    "xz_y0": int(state["xz_y0"]),
+                    "xz_y1": int(state["xz_y1"]),
+                    "yz_x0": int(state["yz_x0"]),
+                    "yz_x1": int(state["yz_x1"]),
+                    "cross_y": int(state["cross_y"]),
+                    "cross_x": int(state["cross_x"]),
+                    "z_center": int(crosshair_slabs.z_center.value),
+                    "z_thickness": int(crosshair_slabs.z_thickness.value),
+                    "y_thickness": float(crosshair_slabs.y_thickness.value),
+                    "x_thickness": float(crosshair_slabs.x_thickness.value),
+                    "apply_rotation": bool(crosshair_slabs.apply_rotation.value),
+                    "image_angle": float(state["image_angle"]),
+                    "roi_height": float(roi_size.height_value.value),
+                    "roi_width": float(roi_size.width_value.value),
+                    "save_xy": save_xy_checkbox.isChecked(),
+                    "save_xz": save_xz_checkbox.isChecked(),
+                    "save_yz": save_yz_checkbox.isChecked(),
+                    "save_annotations": save_annotations_checkbox.isChecked(),
+                    "dashed_annotations": dashed_annotations_checkbox.isChecked(),
+                    "batch_xz": batch_xz_checkbox.isChecked(),
+                    "batch_yz": batch_yz_checkbox.isChecked(),
+                    "batch_spacing": float(batch_spacing.value()),
+                    "batch_thickness": float(batch_thickness.value()),
+                    "batch_alignment": batch_alignment.currentText(),
+                    "xy_batch_start": int(xy_batch_start.value()),
+                    "xy_batch_end": int(xy_batch_end.value()),
+                    "xy_batch_thickness": int(xy_batch_thickness.value()),
+                    "xy_batch_spacing": int(xy_batch_spacing.value()),
+                    "xy_batch_incomplete": xy_batch_incomplete.isChecked(),
+                },
+            }
+            environment = os.environ.copy()
+            environment["ND2_ORTHOGONAL_PREFERENCES"] = json.dumps(preferences)
+            launcher = Path(__file__).resolve().parent.parent / "run_orthogonal_view_faster_interactive.py"
+            command = [sys.executable, str(launcher), str(selected_path)]
+            if output_state["custom_destination"]:
+                command.extend(["--out-dir", str(output_state["dir"])])
+            try:
+                subprocess.Popen(command, cwd=str(launcher.parent), env=environment)
+            except Exception as exc:
+                viewer.status = f"Could not open the new ND2 file: {exc}"
+                print(f"[Load ND2] Failed to start new orthogonal viewer: {exc}")
+                return
+
+            volume_cache.clear()
+            rotated_cache.clear()
+            pending_loads.clear()
+            for key in projection_cache:
+                projection_cache[key] = None
+            state["volume_generation"] = int(state["volume_generation"]) + 1
+            _shutdown_workers()
+            save_queue.shutdown()
+            print(f"[Load ND2] Cleared orthogonal caches and opening: {selected_path}")
+            QtCore.QTimer.singleShot(0, viewer.close)
+
+        load_file_button.clicked.connect(_load_new_nd2)
+
         sidebar_content = QtWidgets.QWidget()
         sidebar_layout = QtWidgets.QVBoxLayout(sidebar_content)
         sidebar_layout.setContentsMargins(6, 6, 6, 6)
@@ -2178,11 +2663,13 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
             sidebar_layout.addWidget(group)
 
         _add_sidebar_section("Orthogonal views", controls)
+        _add_sidebar_section("Load another file", load_file_widget)
         _add_sidebar_section("Crosshair and slabs", crosshair_slabs)
         _add_sidebar_section("ROI size", roi_size)
         _add_sidebar_section("Crop to ROI", crop_to_roi)
         _add_sidebar_section("Reset crop", reset_crop)
         _add_sidebar_section("Save cropped TIFF", save_cropped_tiff)
+        _add_sidebar_section("Annotation shapes", annotation_widget)
         _add_sidebar_section("Save merged JPEG", save_merged)
         _add_sidebar_section("Save individual views", selected_views_widget)
         _add_sidebar_section("Batch orthogonal slices", batch_widget)
@@ -2220,6 +2707,7 @@ def launch(nd2_path: str, out_dir: str | None = None, channel_names: list[str] |
             app.aboutToQuit.connect(_shutdown_workers)
 
         refresh(reason="initial load")
+        _ensure_annotation_layer()
         napari.run()
 
     finally:
